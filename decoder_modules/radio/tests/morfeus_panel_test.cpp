@@ -12,7 +12,7 @@ using namespace std::chrono_literals;
 #define CHECK(expr) do { if (!(expr)) { std::cerr << __LINE__ << " failed: " #expr << '\n'; std::abort(); } } while (false)
 
 static std::atomic<uint64_t> frequency{100000000};
-static std::atomic<int> writes{0}, reads{0};
+static std::atomic<int> writes{0}, reads{0}, errorHz{0};
 static double hardware = 0;
 static ConfigManager config;
 
@@ -26,7 +26,7 @@ namespace morfeus {
                 CHECK(request[2] == 0x81);
                 uint64_t lo = 0;
                 for (int i = 3; i < 11; ++i) { lo = lo * 256 + request[i]; }
-                frequency = lo;
+                frequency = lo + errorHz.load();
                 ++writes;
                 return {};
             }
@@ -67,6 +67,14 @@ static void tick() {
 static void checkLO(uint64_t hz) {
     for (int i = 0; i < 200 && frequency != hz; ++i) { std::this_thread::sleep_for(5ms); }
     CHECK(frequency == hz);
+}
+
+static void checkReceiver(double hz) {
+    for (int i = 0; i < 200 && hardware != hz; ++i) {
+        std::this_thread::sleep_for(5ms);
+        tick();
+    }
+    CHECK(hardware == hz);
 }
 
 int main() {
@@ -121,15 +129,88 @@ int main() {
     // Move the dial with the Radio panel entirely hidden.
     tuner::normalTuning("Radio", 5e9);
     tick();
-    CHECK(hardware + vfo->getOffset() == 270e6);
+    CHECK(hardware == 270e6 && vfo->getOffset() == 0);
+    CHECK(gui::freqSelect.frequency == 5000000000ULL && gui::waterfall.getCenterFrequency() == 5e9);
     checkLO(4730000000ULL);
-    vfo->setOffset(vfo->getOffset() + 12500);
+    vfo->setOffset(12500);
     tick();
-    CHECK(hardware + vfo->getOffset() == 270e6);
-    checkLO(4730012500ULL);
+    std::this_thread::sleep_for(250ms);
+    tick();
+    CHECK(hardware == 270e6 && vfo->getOffset() == 12500 && writes == 1);
+    checkLO(4730000000ULL);
     tuner::centerTuning("Radio", 100e6);
     tick();
-    CHECK(hardware == 100e6 && writes == 2);
+    CHECK(hardware == 100e6 && writes == 1);
+    morfeus::release("Radio");
+
+    // Reproduce a locked USB carrier in an old IF view, then let the mixer
+    // round the requested 2,103,678,000 Hz up by one synthesizer step.
+    rtl = R"({"mode":"Disabled","deviceId":"id","devices":[{"id":"id","label":"RTL-SDR V4"}]})";
+    config.conf["moRFeus"]["RTL-SDR"]["V4"]["alwaysMix"] = true;
+    std::this_thread::sleep_for(550ms);
+    gui::waterfall.setBandwidth(2.4e6);
+    gui::waterfall.setViewBandwidth(2.4e6);
+    vfo->setReference(ImGui::WaterfallVFO::REF_LOWER);
+    vfo->setBandwidth(3720);
+    tuner::centerTuning("Radio", 270958140);
+    vfo->restoreFrequencyLock(true, 2373678000, gui::waterfall.getCenterFrequency());
+    errorHz = 1;
+    track();
+    checkLO(2103678001);
+    checkReceiver(269999999);
+    CHECK(gui::waterfall.getCenterFrequency() == 2373678000 && gui::freqSelect.frequency == 2373678000);
+    CHECK(vfo->getFrequencyLock() && vfo->getLockedFrequency() == 2373678000 && vfo->getOffset() == 0);
+    CHECK(hardware + frequency == gui::waterfall.getCenterFrequency());
+    CHECK(core::configManager.conf["frequency"] == 2373678000);
+
+    tuner::normalTuning("Radio", 2408e6);
+    tick();
+    checkLO(2138000001);
+    checkReceiver(269999999);
+    CHECK(gui::waterfall.getCenterFrequency() == 2408e6 && gui::freqSelect.frequency == 2408e6);
+    CHECK(vfo->getLockedFrequency() == 2408e6 && vfo->getOffset() == 0);
+    gui::freqSelect.setFrequency(2408150000);
+    tuner::normalTuning("Radio", gui::freqSelect.frequency);
+    vfo->setFrequencyLock(true, gui::waterfall.getCenterFrequency());
+    tick();
+    std::this_thread::sleep_for(250ms);
+    tick();
+    CHECK(writes == 3 && frequency == 2138000001 && hardware == 269999999);
+    CHECK(hardware + frequency + vfo->getOffset() == gui::freqSelect.frequency);
+
+    // Panning moves the LO while the locked station stays on the same RF.
+    gui::waterfall.setCenterFrequency(2408250000);
+    sigpath::vfoManager.applyFrequencyLocks(gui::waterfall.getCenterFrequency());
+    tick();
+    checkLO(2138250001);
+    checkReceiver(269999999);
+    CHECK(gui::waterfall.getCenterFrequency() == 2408250000 && vfo->getOffset() == -100000);
+    CHECK(gui::freqSelect.frequency == 2408150000);
+
+    // A real mismatch disarms. Do not leave a multi-GHz lock in the IF view.
+    errorHz = 100;
+    tuner::centerTuning("Radio", 2412e6);
+    vfo->setFrequencyLock(true, gui::waterfall.getCenterFrequency());
+    tick();
+    checkLO(2142000100);
+    for (int i = 0; i < 200 && gui::waterfall.getCenterFrequency() != 270e6; ++i) {
+        std::this_thread::sleep_for(5ms);
+        tick();
+    }
+    CHECK(gui::waterfall.getCenterFrequency() == 270e6 && gui::freqSelect.frequency == 270e6);
+    CHECK(vfo->getFrequencyLock() && vfo->getLockedFrequency() == 270e6 && vfo->getOffset() == 0);
+    CHECK(core::configManager.conf["vfoLocks"]["Radio"]["frequency"] == 270e6);
+    CHECK(sources.claimTuning(&source, "RTL-SDR"));
+    sources.releaseTuning(&source);
+    errorHz = 0;
+    vfo->setFrequencyLock(false, 270e6);
+    vfo->setReference(ImGui::WaterfallVFO::REF_CENTER);
+    int before = reads;
+    frame("Scan USB");
+    frame();
+    for (int i = 0; i < 200 && reads < before + 4; ++i) { std::this_thread::sleep_for(5ms); }
+    CHECK(reads == before + 4 && writes == 5);
+
     sources.selectSource("RX888");
     tick();
     track();
@@ -146,8 +227,23 @@ int main() {
     tick();
     CHECK(hardware == 270e6);
     checkLO(4730000000ULL);
-    morfeus::shutdown();
+    morfeus::release("Radio");
     CHECK(gui::waterfall.getCenterFrequency() == 270e6);
+
+    // A user-selected 1270 MHz IF reproduces the 2.4 GHz mixer demo.
+    config.conf["moRFeus"]["RTL-SDR"]["V4"]["ifHz"] = 1270e6;
+    sources.selectSource("RTL-SDR");
+    track();
+    tuner::normalTuning("Radio", 2400e6);
+    tick();
+    checkLO(1130000000);
+    CHECK(hardware == 1270e6 && gui::waterfall.getCenterFrequency() == 2400e6);
+    tuner::normalTuning("Radio", 2408e6);
+    tick();
+    checkLO(1138000000);
+    CHECK(hardware == 1270e6 && gui::waterfall.getCenterFrequency() == 2408e6);
+    morfeus::shutdown();
+    CHECK(gui::waterfall.getCenterFrequency() == 1270e6);
     sources.tune(110e6);
     CHECK(hardware == 110e6);
     sigpath::vfoManager.deleteVFO(vfo);

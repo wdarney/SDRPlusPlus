@@ -66,6 +66,7 @@ namespace morfeus {
         uint64_t target = 0;
         uint64_t generation = 0;
         Clock::time_point due;
+        bool verifyOnEntry = false;
         bool quit = false;
         std::thread worker;
     };

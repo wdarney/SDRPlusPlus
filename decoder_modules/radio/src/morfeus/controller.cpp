@@ -17,21 +17,26 @@ namespace morfeus {
     }
 
     static void readStatus(Transport& usb, Status& result) {
-        result.frequency = readRegister(usb, 0x81);
-        result.mode = readRegister(usb, 0x82);
+        // Register reads also select the corresponding page on the LCD.
+        // Take one settings snapshot on scan and finish on the LO display.
         result.current = readRegister(usb, 0x83);
         result.bias = readRegister(usb, 0x84);
+        result.mode = readRegister(usb, 0x82);
+        result.frequency = readRegister(usb, 0x81);
     }
 
-    static void writeFrequency(Transport& usb, uint64_t hz) {
+    static uint64_t writeFrequency(Transport& usb, uint64_t hz) {
         if (hz < minLO || hz > maxLO) { throw std::runtime_error("LO outside mixer range."); }
         Request packet{0, 0x77, 0x81};
         for (int i = 0; i < 8; ++i) { packet[10 - i] = (unsigned char)(hz >> (8 * i)); }
         usb.exchange(packet); // Consume the ACK. Its contents are undocumented.
         std::this_thread::sleep_for(100ms);
-        if (readRegister(usb, 0x81) != hz) {
-            throw std::runtime_error("LO readback mismatch. Check moRFeus.");
+        auto actual = readRegister(usb, 0x81);
+        if (!matchesLO(hz, actual)) {
+            throw std::runtime_error("LO readback mismatch. Requested " + std::to_string(hz) +
+                                     " Hz, received " + std::to_string(actual) + " Hz.");
         }
+        return actual;
     }
 
     Controller::Controller(std::unique_ptr<Transport> transport)
@@ -55,6 +60,7 @@ namespace morfeus {
         ++generation;
         state.armed = false;
         target = 0;
+        verifyOnEntry = false;
         wake.notify_one();
     }
 
@@ -87,7 +93,8 @@ namespace morfeus {
         std::lock_guard<std::mutex> lock(mutex);
         if (!state.armed || lo == target) { return; }
         // One pending value. Bound the update rate even for continuous drags.
-        if (!target || target == state.frequency) { due = Clock::now() + 80ms; }
+        if (!target && lo) { verifyOnEntry = true; }
+        if (!target || matchesLO(target, state.frequency)) { due = Clock::now() + 80ms; }
         target = lo;
         wake.notify_one();
     }
@@ -97,7 +104,7 @@ namespace morfeus {
         auto poll = Clock::time_point::max();
         while (!quit) {
             auto now = Clock::now();
-            bool pending = state.armed && target && target != state.frequency;
+            bool pending = state.armed && target && (verifyOnEntry || !matchesLO(target, state.frequency));
             if (action == Action::Idle && !state.connected) {
                 wake.wait(lock);
                 continue;
@@ -109,9 +116,10 @@ namespace morfeus {
 
             auto command = action;
             action = Action::Idle;
-            auto path = requestedPath;
+            auto path = command == Action::Open ? requestedPath : state.path;
             auto revision = generation;
             auto hz = target;
+            bool verify = verifyOnEntry;
             lock.unlock();
 
             try {
@@ -140,18 +148,30 @@ namespace morfeus {
                     poll = state.connected ? Clock::now() + 1s : Clock::time_point::max();
                 }
                 else if (now >= poll) {
-                    Status result;
-                    readStatus(*usb, result);
+                    // No HID reports while idle. Monitor only the LO during
+                    // conversion, without cycling through the settings pages.
+                    uint64_t actual = 0;
+                    if (hz) {
+                        actual = readRegister(*usb, 0x81);
+                    }
+                    else {
+                        auto paths = usb->enumerate();
+                        if (std::find(paths.begin(), paths.end(), path) == paths.end()) {
+                            throw std::runtime_error("moRFeus disconnected. Scan USB to reconnect.");
+                        }
+                    }
                     lock.lock();
                     if (action != Action::Idle) { continue; }
-                    if (state.armed && (result.mode != 0 || (target && result.frequency != state.frequency))) {
-                        cancelLocked();
-                        state.message = "Mode or LO changed on the device. Tracking stopped.";
+                    if (hz && generation == revision && !verifyOnEntry) {
+                        // A new request may still be waiting for its write.
+                        // Both the previous readback and the requested LO
+                        // (within one step) are valid during that interval.
+                        if (target && actual != state.frequency && !matchesLO(target, actual)) {
+                            cancelLocked();
+                            state.message = "LO changed on the device. Tracking stopped.";
+                        }
+                        state.frequency = actual;
                     }
-                    state.frequency = result.frequency;
-                    state.mode = result.mode;
-                    state.current = result.current;
-                    state.bias = result.bias;
                     poll = Clock::now() + 1s;
                 }
                 else {
@@ -160,12 +180,19 @@ namespace morfeus {
                     if (readRegister(*usb, 0x82) != 0) {
                         throw std::runtime_error("Set moRFeus to mixer mode and scan again.");
                     }
+                    // The front panel may have changed since the last scan.
+                    auto initial = verify ? readRegister(*usb, 0x81) : 0;
                     lock.lock();
                     if (quit || revision != generation || hz != target) { continue; }
+                    if (verify) {
+                        verifyOnEntry = false;
+                        state.frequency = initial;
+                        if (matchesLO(hz, initial)) { continue; }
+                    }
                     lock.unlock();
-                    writeFrequency(*usb, hz);
+                    auto actual = writeFrequency(*usb, hz);
                     lock.lock();
-                    if (action == Action::Idle) { state.frequency = hz; }
+                    if (action == Action::Idle) { state.frequency = actual; }
                 }
             }
             catch (const std::exception& e) {

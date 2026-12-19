@@ -89,6 +89,8 @@ namespace morfeus {
     private:
         bool refreshProfile(bool force = false);
         void saveSettings();
+        Plan tuningPlan(const std::string& radio, double center) const;
+        void syncDial(double center);
         void update(double center);
         void stop(const std::string& reason = {});
 
@@ -100,6 +102,8 @@ namespace morfeus {
         Settings settings{};
         std::string owner;
         std::string notice;
+        bool mixing = false;
+        double lastCenter = 0;
         double lastReceiver = 0;
     };
 
@@ -136,6 +140,40 @@ namespace morfeus {
         config.release(true);
     }
 
+    Plan Panel::tuningPlan(const std::string& radio, double center) const {
+        double offset = sigpath::vfoManager.getOffset(radio);
+        auto p = plan(settings, center, offset);
+        // Normal tuning places a distant new carrier near the edge of the
+        // waterfall. Start a converted band on the requested RF instead.
+        // This also recovers a locked RF left far outside an old IF view.
+        double halfSpan = gui::waterfall.getBandwidth() / 2;
+        bool jump = center != lastCenter && std::abs(p.rf - lastCenter) >= halfSpan &&
+                    std::abs(offset) <= halfSpan && gui::waterfall.selectedVFO == radio;
+        if (offset && (p.error || !settings.contains(p.receiver) || (p.lo && (!mixing || jump)))) {
+            return plan(settings, p.rf, 0);
+        }
+        return p;
+    }
+
+    void Panel::syncDial(double center) {
+        // Keep the tracked VFO at its current offset when changing frequency
+        // coordinates. Reapplying a GHz lock against an IF would push the
+        // carrier far outside the capture and split the dial from the scale.
+        auto& vfos = sigpath::vfoManager;
+        bool locked = vfos.getFrequencyLock(owner);
+        if (locked) { vfos.setFrequencyLock(owner, true, center); }
+        vfos.applyFrequencyLocks(center);
+        gui::freqSelect.setFrequency(std::llround(center + vfos.getOffset(gui::waterfall.selectedVFO)));
+        core::configManager.acquire();
+        core::configManager.conf["frequency"] = center;
+        core::configManager.conf["vfoOffsets"][owner] = vfos.getOffset(owner);
+        if (locked) {
+            core::configManager.conf["vfoLocks"][owner]["enabled"] = true;
+            core::configManager.conf["vfoLocks"][owner]["frequency"] = vfos.getLockedFrequency(owner);
+        }
+        core::configManager.release(true);
+    }
+
     void Panel::stop(const std::string& reason) {
         device.disarm();
         sigpath::sourceManager.releaseTuning(this);
@@ -144,14 +182,9 @@ namespace morfeus {
         // the receiver. Also leave a usable startup frequency on normal quit.
         if (lastReceiver > 0 && gui::waterfall.getCenterFrequency() != lastReceiver) {
             gui::waterfall.setCenterFrequency(lastReceiver);
-            sigpath::vfoManager.applyFrequencyLocks(lastReceiver);
-            auto it = gui::waterfall.vfos.find(gui::waterfall.selectedVFO);
-            double offset = it == gui::waterfall.vfos.end() ? 0 : it->second->generalOffset;
-            gui::freqSelect.setFrequency(lastReceiver + offset);
-            core::configManager.acquire();
-            core::configManager.conf["frequency"] = lastReceiver;
-            core::configManager.release(true);
+            syncDial(lastReceiver);
         }
+        mixing = false;
         owner.clear();
         notice = reason;
     }
@@ -159,23 +192,28 @@ namespace morfeus {
     void Panel::update(double center) {
         if (owner.empty()) { return; }
         if (refreshProfile()) { return; }
-        if (!device.status().armed) { return stop("Tracking stopped. Check moRFeus."); }
+        auto state = device.status();
+        if (!state.armed) { return stop("Tracking stopped. Dial and waterfall show receiver frequencies."); }
         if (!sigpath::vfoManager.vfoExists(owner)) { return stop(); }
-        Plan p = plan(settings, center, sigpath::vfoManager.getOffset(owner));
+        Plan p = tuningPlan(owner, center);
         if (p.error) {
             device.follow(0);
             return;
         }
-        // A wide waterfall can leave the hardware center beyond a band
-        // edge even though the carrier is legal. Center only in that case.
-        if (!settings.contains(p.receiver)) {
-            tuner::centerTuning(owner, p.rf);
-            p = plan(settings, p.rf, 0);
+        double receiver = p.receiverFor(state.frequency);
+        if (p.lo) {
+            receiver = std::clamp(receiver, std::max(minRF, settings.minHz), std::min(maxRF, settings.maxHz));
         }
-        if (!sigpath::sourceManager.tuneReceiver(this, p.receiver)) {
+        if (!sigpath::sourceManager.tuneReceiver(this, receiver)) {
             return stop("Receiver control lost. Check the source, offset and Rigctl.");
         }
-        lastReceiver = p.receiver;
+        if (p.center != std::round(center)) {
+            tuner::centerTuning(owner, p.center);
+            syncDial(p.center);
+        }
+        lastReceiver = receiver;
+        lastCenter = p.center;
+        mixing = p.lo != 0;
         sigpath::iqFrontEnd.setConverterInversion(p.inverted);
         device.follow(p.lo);
     }
@@ -220,11 +258,11 @@ namespace morfeus {
         }
         if (!state.message.empty()) { ImGui::TextWrapped("%s", state.message.c_str()); }
         if (state.connected) {
-            ImGui::Text("LO   %.6f MHz", state.frequency / 1e6);
-            ImGui::TextWrapped("%s  |  Current %llu  |  Bias tee %s",
+            ImGui::Text("LO readback   %.6f MHz", state.frequency / 1e6);
+            ImGui::TextWrapped("At scan  |  %s  |  Current %llu  |  Bias tee %s",
                 state.mode == 0 ? "Mixer" : state.mode == 1 ? "Generator" : "Unknown mode",
                 (unsigned long long)state.current, state.bias ? "on" : "off");
-            if (state.mode != 0) { ImGui::TextWrapped("Select mixer mode on moRFeus."); }
+            if (state.mode != 0) { ImGui::TextWrapped("Select mixer mode on moRFeus and scan again."); }
         }
         if (!notice.empty()) { ImGui::TextWrapped("%s", notice.c_str()); }
         if (profile.source.empty()) { ImGui::TextUnformatted("Select an SDR source."); return; }
@@ -242,19 +280,18 @@ namespace morfeus {
             }
             if (changed) { saveSettings(); }
         }
-        else {
-            ImGui::Text("IF   %.6f MHz", settings.ifHz / 1e6);
-            ImGui::Text("SDR center   %.6f MHz", lastReceiver / 1e6);
+        auto p = tuningPlan(radio, gui::waterfall.getCenterFrequency());
+        ImGui::Text("VFO RF   %.6f MHz", p.rf / 1e6);
+        if (active) {
+            ImGui::Text("Waterfall center   %.6f MHz", p.center / 1e6);
+            ImGui::Text("SDR hardware   %.6f MHz", lastReceiver / 1e6);
         }
-
-        auto p = plan(settings, gui::waterfall.getCenterFrequency(), sigpath::vfoManager.getOffset(radio));
-        ImGui::Text("RF   %.6f MHz", p.rf / 1e6);
         if (p.error) { ImGui::TextWrapped("%s%s", active ? "Paused. " : "", p.error); }
         else if (!p.lo) { ImGui::TextWrapped("Direct reception. Bypass the mixer in the RF path."); }
         else {
             ImGui::Text("Target LO   %.6f MHz", p.lo / 1e6);
             ImGui::TextUnformatted(p.inverted ? "High side (IQ corrected)" :
-                                   p.rf < settings.ifHz ? "Sum output" : "Low side");
+                                   p.sum ? "Sum output" : "Low side");
         }
 
         if (active) {
