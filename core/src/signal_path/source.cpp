@@ -34,6 +34,7 @@ void SourceManager::unregisterSource(std::string name) {
             sources[selectedName]->deselectHandler(sources[selectedName]->ctx);
         }
         sigpath::iqFrontEnd.setInput(&nullSource);
+        tuningOwner = nullptr;
         selectedHandler = NULL;
         selectedName.clear();
     }
@@ -181,6 +182,7 @@ void SourceManager::selectSource(std::string name) {
     if (selectedHandler != NULL) {
         sources[selectedName]->deselectHandler(sources[selectedName]->ctx);
     }
+    if (selectedName != name) { tuningOwner = nullptr; }
     selectedHandler = sources[name];
     selectedHandler->selectHandler(selectedHandler->ctx);
     selectedName = name;
@@ -207,6 +209,7 @@ void SourceManager::start() {
         return;
     }
     selectedHandler->startHandler(selectedHandler->ctx);
+    receiverNeedsTune = true;
 }
 
 void SourceManager::stop() {
@@ -222,6 +225,12 @@ void SourceManager::tune(double freq) {
     if (selectedHandler == NULL) {
         return;
     }
+    // Never pass a virtual RF (possibly above UINT32_MAX) to the SDR, even
+    // transiently. The owner will supply the physical center after VFO updates.
+    if (tuningOwner) {
+        onRetune.emit(freq);
+        return;
+    }
     // TODO: No need to always retune the hardware in Panadapter mode
     selectedHandler->tuneHandler(abs(((tuneMode == TuningMode::NORMAL) ? (freq + tuneOffset) : ifFreq)), selectedHandler->ctx);
     onRetune.emit(freq + tuneOffset);
@@ -229,16 +238,52 @@ void SourceManager::tune(double freq) {
 }
 
 void SourceManager::setTuningOffset(double offset) {
+    std::lock_guard<std::recursive_mutex> lock(sourceMtx);
+    if (offset != 0.0) { tuningOwner = nullptr; }
     tuneOffset = offset;
     tune(currentFreq);
 }
 
 void SourceManager::setTuningMode(TuningMode mode) {
+    std::lock_guard<std::recursive_mutex> lock(sourceMtx);
+    if (mode != NORMAL) { tuningOwner = nullptr; }
     tuneMode = mode;
     tune(currentFreq);
 }
 
 void SourceManager::setPanadapterIF(double freq) {
+    std::lock_guard<std::recursive_mutex> lock(sourceMtx);
     ifFreq = freq;
     tune(currentFreq);
+}
+
+bool SourceManager::claimTuning(const void* owner, const std::string& source) {
+    std::lock_guard<std::recursive_mutex> lock(sourceMtx);
+    if (!owner || tuningOwner || !selectedHandler || source != selectedName ||
+        tuneMode != NORMAL || tuneOffset != 0.0) { return false; }
+    tuningOwner = owner;
+    receiverNeedsTune = true;
+    return true;
+}
+
+bool SourceManager::tuneReceiver(const void* owner, double hz) {
+    std::lock_guard<std::recursive_mutex> lock(sourceMtx);
+    if (!owner || owner != tuningOwner || !std::isfinite(hz) || hz < 0) { return false; }
+    if (receiverNeedsTune || hz != currentFreq) {
+        try {
+            selectedHandler->tuneHandler(hz, selectedHandler->ctx);
+        }
+        catch (...) {
+            flog::error("Source '{}' could not tune to {} Hz", selectedName, hz);
+            return false;
+        }
+        currentFreq = hz;
+        receiverNeedsTune = false;
+    }
+    return true;
+}
+
+void SourceManager::releaseTuning(const void* owner) {
+    std::lock_guard<std::recursive_mutex> lock(sourceMtx);
+    if (owner == tuningOwner) { tuningOwner = nullptr; }
 }

@@ -24,6 +24,9 @@ MOD_EXPORT void _DELETE_INSTANCE_(void* instance) {
 }
 
 MOD_EXPORT void _END_() {
+#ifdef RADIO_MORFEUS
+    morfeus::shutdown();
+#endif
     config.disableAutoSave();
     config.save();
 }

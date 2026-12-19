@@ -18,6 +18,9 @@
 #include "radio_interface.h"
 #include "radio_module_interface.h"
 #include "demod.h"
+#ifdef RADIO_MORFEUS
+#include "morfeus/panel.h"
+#endif
 
 static ConfigManager config;
 
@@ -164,6 +167,9 @@ public:
     }
 
     void disable() {
+#ifdef RADIO_MORFEUS
+        morfeus::release(name);
+#endif
         enabled = false;
         ifChain.stop();
         if (selectedDemod) { selectedDemod->stop(); }
@@ -368,6 +374,9 @@ private:
             break;
         }
 
+#ifdef RADIO_MORFEUS
+        if (_this->enabled && _this->vfo) { morfeus::draw(_this->name, config); }
+#endif
         if (!_this->enabled) { style::endDisabled(); }
     }
 

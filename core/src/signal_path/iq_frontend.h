@@ -29,6 +29,7 @@ public:
     void setBuffering(bool enabled);
     void setDecimation(int ratio);
     void setInvertIQ(bool enabled);
+    void setConverterInversion(bool inverted);
     void setDCBlocking(bool enabled);
 
     void bindIQStream(dsp::stream<dsp::complex_t>* stream);
@@ -103,5 +104,7 @@ protected:
     double effectiveSr;
 
     bool _init = false;
+    bool invertIQ = false;
+    bool converterInverted = false;
 
 };

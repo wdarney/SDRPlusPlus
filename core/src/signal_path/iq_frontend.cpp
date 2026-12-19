@@ -126,7 +126,14 @@ void IQFrontEnd::setDCBlocking(bool enabled) {
 }
 
 void IQFrontEnd::setInvertIQ(bool enabled) {
-    preproc.setBlockEnabled(&conjugate, enabled, [=](dsp::stream<dsp::complex_t>* out){ split.setInput(out); });
+    invertIQ = enabled;
+    preproc.setBlockEnabled(&conjugate, invertIQ != converterInverted, [=](dsp::stream<dsp::complex_t>* out){ split.setInput(out); });
+}
+
+void IQFrontEnd::setConverterInversion(bool inverted) {
+    if (converterInverted == inverted) { return; }
+    converterInverted = inverted;
+    setInvertIQ(invertIQ);
 }
 
 void IQFrontEnd::bindIQStream(dsp::stream<dsp::complex_t>* stream) {

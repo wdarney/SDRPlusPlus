@@ -371,6 +371,8 @@ void MainWindow::draw() {
         core::configManager.release(true);
     }
 
+    onTuningUpdate.emit(gui::waterfall.getCenterFrequency());
+
     int _fftHeight = gui::waterfall.getFFTHeight();
     if (fftHeight != _fftHeight) {
         fftHeight = _fftHeight;

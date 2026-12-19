@@ -32,6 +32,9 @@ public:
     bool playButtonLocked = false;
 
     Event<bool> onPlayStateChange;
+    // GUI thread, after resolving dial, waterfall and VFO lock changes. Also
+    // runs with menus hidden and without holding the waterfall's FFT mutex.
+    Event<double> onTuningUpdate;
 
 private:
     static void vfoAddedHandler(VFOManager::VFO* vfo, void* ctx);
